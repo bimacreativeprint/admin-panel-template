@@ -58,6 +58,13 @@ export interface Product {
   brand?: string | null
   stock: number
   cost_price: string | number
+  is_composite?: boolean
+  components?: {
+    child_id: number
+    qty: number
+    name: string
+    cost_price: string | number
+  }[]
 }
 
 interface ProductsTableProps {
@@ -262,7 +269,21 @@ export function ProductsTable({ initialProducts = [] }: ProductsTableProps) {
                 return (
                   <TableRow key={p.id}>
                     <TableCell>
-                      <span className="font-semibold text-sm">{p.name}</span>
+                      <div className="flex flex-col gap-0.5">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-semibold text-sm text-foreground">{p.name}</span>
+                          {p.is_composite && (
+                            <Badge variant="outline" className="px-1.5 py-0 text-[10px] font-medium bg-indigo-50/50 text-indigo-600 border-indigo-200 dark:bg-indigo-950/20 dark:text-indigo-400 dark:border-indigo-900/50">
+                              Komposit
+                            </Badge>
+                          )}
+                        </div>
+                        {p.is_composite && p.components && p.components.length > 0 && (
+                          <span className="text-[10px] text-muted-foreground block max-w-[250px] truncate" title={p.components.map(c => `${c.name} (${c.qty}x)`).join(", ")}>
+                            Bahan: {p.components.map(c => `${c.name} (${c.qty}x)`).join(", ")}
+                          </span>
+                        )}
+                      </div>
                     </TableCell>
                     <TableCell className="font-mono text-xs text-muted-foreground">
                       {p.barcode || "-"}

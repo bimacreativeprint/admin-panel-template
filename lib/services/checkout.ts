@@ -67,51 +67,118 @@ export async function checkoutFIFO(options: CheckoutOptions): Promise<CheckoutRe
           [saleId, qty, sellingPrice, name]
         )
       } else {
-        // Database product: FIFO stock deductions
-        // Check cumulative stock across all active batches for this product
-        const stockCheck = await client.query(
-          "SELECT SUM(current_qty) as total_stock FROM product_batches WHERE product_id = $1 AND current_qty > 0",
+        // Check if the product has components (composite product)
+        const componentsQuery = await client.query(
+          "SELECT child_id, qty FROM product_components WHERE parent_id = $1",
           [productId]
         )
-        const totalStock = parseInt(stockCheck.rows[0].total_stock || "0", 10)
+        const components = componentsQuery.rows
 
-        if (totalStock < qty) {
-          throw new Error(`Stok tidak mencukupi untuk "${name}". Tersedia: ${totalStock}, Diminta: ${qty}`)
-        }
+        if (components.length > 0) {
+          // It is a composite product!
+          // 1. Verify stock of all component products first
+          for (const comp of components) {
+            const totalRequired = comp.qty * qty
+            const stockCheck = await client.query(
+              "SELECT SUM(current_qty) as total_stock FROM product_batches WHERE product_id = $1 AND current_qty > 0",
+              [comp.child_id]
+            )
+            const totalStock = parseInt(stockCheck.rows[0].total_stock || "0", 10)
 
-        // Retrieve all active batches ordered by received_date ASC (FIFO)
-        const batchesQuery = await client.query(
-          `SELECT id, purchase_price, current_qty 
-           FROM product_batches 
-           WHERE product_id = $1 AND current_qty > 0 
-           ORDER BY received_date ASC, id ASC`,
-          [productId]
-        )
-        const batches = batchesQuery.rows
+            if (totalStock < totalRequired) {
+              const nameQuery = await client.query("SELECT name FROM products WHERE id = $1", [comp.child_id])
+              const compName = nameQuery.rows[0]?.name || "Bahan Baku"
+              throw new Error(`Stok bahan baku "${compName}" tidak mencukupi untuk membuat "${name}". Tersedia: ${totalStock}, Dibutuhkan: ${totalRequired}`)
+            }
+          }
 
-        let remainingQtyNeeded = qty
+          // 2. Perform FIFO stock deduction on each component and accumulate total cost
+          let totalCompositeCost = 0
 
-        for (const batch of batches) {
-          if (remainingQtyNeeded <= 0) break
+          for (const comp of components) {
+            const totalRequired = comp.qty * qty
+            const batchesQuery = await client.query(
+              `SELECT id, purchase_price, current_qty 
+               FROM product_batches 
+               WHERE product_id = $1 AND current_qty > 0 
+               ORDER BY received_date ASC, id ASC`,
+              [comp.child_id]
+            )
+            const batches = batchesQuery.rows
+            let remainingQtyNeeded = totalRequired
 
-          const available = batch.current_qty
-          const toDeduct = Math.min(available, remainingQtyNeeded)
-          const updatedQty = available - toDeduct
+            for (const batch of batches) {
+              if (remainingQtyNeeded <= 0) break
 
-          // Deduct from this batch
-          await client.query(
-            "UPDATE product_batches SET current_qty = $1 WHERE id = $2",
-            [updatedQty, batch.id]
-          )
+              const available = batch.current_qty
+              const toDeduct = Math.min(available, remainingQtyNeeded)
+              const updatedQty = available - toDeduct
 
-          // Save snapshot to sale_details with product_name snapshot
+              // Deduct from this component's batch
+              await client.query(
+                "UPDATE product_batches SET current_qty = $1 WHERE id = $2",
+                [updatedQty, batch.id]
+              )
+
+              totalCompositeCost += toDeduct * parseFloat(batch.purchase_price)
+              remainingQtyNeeded -= toDeduct
+            }
+          }
+
+          // 3. Save single snapshot record in sale_details for the composite parent product
+          const unitCostPrice = totalCompositeCost / qty
           await client.query(
             `INSERT INTO sale_details (sale_id, batch_id, qty, cost_price, selling_price, product_name)
-             VALUES ($1, $2, $3, $4, $5, $6)`,
-            [saleId, batch.id, toDeduct, batch.purchase_price, sellingPrice, name]
+             VALUES ($1, NULL, $2, $3, $4, $5)`,
+            [saleId, qty, unitCostPrice, sellingPrice, name]
           )
+        } else {
+          // Standard product: standard FIFO stock deductions
+          // Check cumulative stock across all active batches for this product
+          const stockCheck = await client.query(
+            "SELECT SUM(current_qty) as total_stock FROM product_batches WHERE product_id = $1 AND current_qty > 0",
+            [productId]
+          )
+          const totalStock = parseInt(stockCheck.rows[0].total_stock || "0", 10)
 
-          remainingQtyNeeded -= toDeduct
+          if (totalStock < qty) {
+            throw new Error(`Stok tidak mencukupi untuk "${name}". Tersedia: ${totalStock}, Diminta: ${qty}`)
+          }
+
+          // Retrieve all active batches ordered by received_date ASC (FIFO)
+          const batchesQuery = await client.query(
+            `SELECT id, purchase_price, current_qty 
+             FROM product_batches 
+             WHERE product_id = $1 AND current_qty > 0 
+             ORDER BY received_date ASC, id ASC`,
+            [productId]
+          )
+          const batches = batchesQuery.rows
+
+          let remainingQtyNeeded = qty
+
+          for (const batch of batches) {
+            if (remainingQtyNeeded <= 0) break
+
+            const available = batch.current_qty
+            const toDeduct = Math.min(available, remainingQtyNeeded)
+            const updatedQty = available - toDeduct
+
+            // Deduct from this batch
+            await client.query(
+              "UPDATE product_batches SET current_qty = $1 WHERE id = $2",
+              [updatedQty, batch.id]
+            )
+
+            // Save snapshot to sale_details with product_name snapshot
+            await client.query(
+              `INSERT INTO sale_details (sale_id, batch_id, qty, cost_price, selling_price, product_name)
+               VALUES ($1, $2, $3, $4, $5, $6)`,
+              [saleId, batch.id, toDeduct, batch.purchase_price, sellingPrice, name]
+            )
+
+            remainingQtyNeeded -= toDeduct
+          }
         }
       }
 
